@@ -301,6 +301,19 @@ td.wrap-desc, .wrap-desc{ min-width:200px; max-width:320px; white-space:normal; 
   #print-area table.doc-mini th, #print-area table.doc-mini td{ padding:4pt 24pt; min-width:80pt; }
   #print-area table.doc-mini th{ background:#f4f4f4; }
   #print-area table.doc-table-pedido th:nth-child(3), #print-area table.doc-table-pedido td:nth-child(3){ width:34%; }
+  /* Pedido de Compra: colunas fixas estreitas e Descrição (4ª coluna) com todo o espaço restante */
+  #print-area table.doc-table-compra{ font-size:8pt; table-layout:fixed; }
+  #print-area table.doc-table-compra th, #print-area table.doc-table-compra td{ padding:3pt 4pt; vertical-align:top; overflow-wrap:anywhere; }
+  #print-area table.doc-table-compra th{ font-size:7pt; vertical-align:middle; }
+  #print-area table.doc-table-compra .sub{ color:#646464; font-size:7pt; }
+  #print-area table.doc-table-compra tr{ page-break-inside:avoid; }
+  #print-area table.doc-table-compra thead{ display:table-header-group; }
+  #print-area table.doc-table-compra th:nth-child(1){ width:4.5%; } #print-area table.doc-table-compra th:nth-child(2){ width:18%; } #print-area table.doc-table-compra th:nth-child(3){ width:10%; }
+  #print-area table.doc-table-compra th:nth-child(5){ width:6%; } #print-area table.doc-table-compra th:nth-child(6){ width:3%; } #print-area table.doc-table-compra th:nth-child(7){ width:4%; }
+  #print-area table.doc-table-compra th:nth-child(8){ width:4.5%; } #print-area table.doc-table-compra th:nth-child(9){ width:4%; } #print-area table.doc-table-compra th:nth-child(10){ width:6.5%; }
+  #print-area table.doc-table-compra th:nth-child(11){ width:7.5%; } #print-area table.doc-table-compra th:nth-child(12){ width:6%; }
+  #print-area table.doc-table-compra td:nth-child(3), #print-area table.doc-table-compra td:nth-child(n+7):nth-child(-n+11){ white-space:nowrap; }
+  #print-area table.doc-table-compra td:nth-child(n+7):nth-child(-n+11){ text-align:right; }
   #print-area th{ background:#ebebeb !important; color:#141414; font-weight:bold; -webkit-print-color-adjust:exact; print-color-adjust:exact; }
 }
 </style>
@@ -8439,21 +8452,51 @@ function montarPdfPedidoCompra(doc, left){
   });
   y += 6;
 
-  const colunas = ['Órgão','Cidade','Secretaria','Ordem de compra','Empenho','Item','Lote','Descrição','Marca','Un.','Quantidade','Recebida','Saldo','Valor unit.','Subtotal','Observação'];
-  const linhas = itens.map(it=>{
+  // Layout enxuto: Órgão/Cidade/Secretaria, OC/Empenho e Item/Lote ficam agrupados em colunas únicas
+  // (várias linhas na mesma célula) para sobrar largura para a Descrição.
+  const colunas = ['Item','Origem','OC / Empenho','Descrição','Marca','Un.','Qtd.','Receb.','Saldo','Valor unit.','Subtotal','Obs.'];
+  const linhas = linhasPedidoCompraImpressao(itens, cancelado).map(r=>[
+    r.item+(r.lote?'\nLote '+r.lote:''), r.origem.join('\n')||'—', r.ocEmp.join('\n')||'—',
+    r.descricao, r.marca, r.unidade, r.qtd, r.rec, r.saldo, r.unit, r.subtotal, r.obs,
+  ]);
+  doc.autoTable({
+    startY:y, head:[colunas], body:linhas,
+    styles:{fontSize:7.5,cellPadding:3,overflow:'linebreak',valign:'top'},
+    headStyles:{fillColor:[235,235,235],textColor:20,fontStyle:'bold',valign:'middle'},
+    columnStyles:{
+      0:{cellWidth:36}, 1:{cellWidth:100}, 2:{cellWidth:62}, /* 3 = Descrição: ocupa o restante da página */
+      4:{cellWidth:52}, 5:{cellWidth:22,halign:'center'}, 6:{cellWidth:30,halign:'right'}, 7:{cellWidth:32,halign:'right'},
+      8:{cellWidth:30,halign:'right'}, 9:{cellWidth:46,halign:'right'}, 10:{cellWidth:52,halign:'right'}, 11:{cellWidth:56},
+    },
+    margin:{left,right:left}, theme:'grid', rowPageBreak:'avoid',
+  });
+  return 'pedido-compra-'+(p.dataPedido||'')+'.pdf';
+}
+
+// Linhas do Pedido de Compra para impressão/PDF (compartilhado): agrupa a origem (órgão, cidade, secretaria) e OC/empenho.
+function linhasPedidoCompraImpressao(itens, cancelado){
+  return itens.map(it=>{
     const qtd = Number(it.quantidade)||0;
     const rec = cancelado?0:Math.min(Number(it.quantidadeRecebida)||0, qtd);
-    const saldoItem = cancelado?0:(qtd-rec);
     const unit = Number(it.valorUnitario)||0;
-    const origemP = it.origemPedidoId ? pedidoById(it.origemPedidoId) : null;
-    return [
-      (origemP&&origemP.orgao)||'—', (origemP&&origemP.cidade)||'—', (origemP&&origemP.secretaria)||'—', (origemP&&origemP.ordemCompra)||'—', (origemP&&origemP.empenho)||'—',
-      it.numeroItem||'—', it.lote||'—', it.descricao||'', it.marca||'—', it.unidade||'—',
-      qtd, rec, saldoItem, pdfBRL(unit), pdfBRL(qtd*unit), it.observacoes||'—',
-    ];
+    const o = it.origemPedidoId ? pedidoById(it.origemPedidoId) : null;
+    const origem = [];
+    if(o&&o.orgao) origem.push(o.orgao);
+    // A cidade só entra quando o nome do órgão ainda não a cita (ex.: "MUNICIPIO DE IBIRUBA" já diz IBIRUBA/RS).
+    const norm = s=>String(s||'').normalize('NFD').replace(/[̀-ͯ]/g,'').toUpperCase();
+    const cidadeBase = o&&o.cidade ? String(o.cidade).split('/')[0].trim() : '';
+    const cidadeRedundante = cidadeBase && o.orgao && norm(o.orgao).includes(norm(cidadeBase));
+    const cidSec = [cidadeRedundante?'':(o&&o.cidade), o&&o.secretaria].filter(Boolean).join(' — ');
+    if(cidSec) origem.push(cidSec);
+    const ocEmp = [];
+    if(o&&o.ordemCompra) ocEmp.push('OC '+o.ordemCompra);
+    if(o&&o.empenho) ocEmp.push('Emp. '+o.empenho);
+    return {
+      item: it.numeroItem||'—', lote: it.lote||'', origem, ocEmp,
+      descricao: it.descricao||'', marca: it.marca||'—', unidade: it.unidade||'—',
+      qtd, rec, saldo: cancelado?0:(qtd-rec), unit: pdfBRL(unit), subtotal: pdfBRL(qtd*unit), obs: it.observacoes||'—',
+    };
   });
-  doc.autoTable({ startY:y, head:[colunas], body:linhas, styles:{fontSize:7,cellPadding:3,overflow:'linebreak'}, headStyles:{fillColor:[235,235,235],textColor:20,fontStyle:'bold'}, margin:{left,right:left}, theme:'grid' });
-  return 'pedido-compra-'+(p.dataPedido||'')+'.pdf';
 }
 
 function montarPdfFatura(doc, left){
@@ -8732,21 +8775,17 @@ function montarImpressaoPedidoCompra(){
   const saldoReceber = cancelado?0:(valorTotalCalc-valorRecebidoCalc);
   const campos = [['Fornecedor', p.fornecedor], ['CNPJ do fornecedor', p.cnpjFornecedor], ['Ordem de compra', p.ordemCompra],
    ['Status', STATUS_PEDIDO_COMPRA_LABEL[p.status]||p.status], ['Valor total', pdfBRL(valorTotalCalc)], ['Saldo a receber', pdfBRL(saldoReceber)]];
-  const colunas = ['Órgão','Cidade','Secretaria','Ordem de compra','Empenho','Item','Lote','Descrição','Marca','Un.','Quantidade','Recebida','Saldo','Valor unit.','Subtotal','Observação'];
-  const linhas = itens.map(it=>{
-    const qtd = Number(it.quantidade)||0;
-    const rec = cancelado?0:Math.min(Number(it.quantidadeRecebida)||0, qtd);
-    const saldoItem = cancelado?0:(qtd-rec);
-    const unit = Number(it.valorUnitario)||0;
-    const origemP = it.origemPedidoId ? pedidoById(it.origemPedidoId) : null;
-    return [
-      (origemP&&origemP.orgao)||'—', (origemP&&origemP.cidade)||'—', (origemP&&origemP.secretaria)||'—', (origemP&&origemP.ordemCompra)||'—', (origemP&&origemP.empenho)||'—',
-      it.numeroItem||'—', it.lote||'—', it.descricao||'', it.marca||'—', it.unidade||'—',
-      qtd, rec, saldoItem, pdfBRL(unit), pdfBRL(qtd*unit), it.observacoes||'—',
-    ];
-  });
+  // Layout enxuto: Órgão/Cidade/Secretaria, OC/Empenho e Item/Lote agrupados em colunas únicas para dar largura à Descrição.
+  const colunas = ['Item','Origem','OC / Empenho','Descrição','Marca','Un.','Qtd.','Receb.','Saldo','Valor unit.','Subtotal','Obs.'];
+  const quebra = arr => arr.length ? arr.map(esc).join('<br>') : '—';
+  const linhas = linhasPedidoCompraImpressao(itens, cancelado).map(r=>[
+    esc(r.item)+(r.lote?'<br><span class="sub">Lote '+esc(r.lote)+'</span>':''),
+    r.origem.length ? '<b>'+esc(r.origem[0])+'</b>'+(r.origem[1]?'<br>'+esc(r.origem[1]):'') : '—',
+    quebra(r.ocEmp), esc(r.descricao), esc(r.marca), esc(r.unidade),
+    r.qtd, r.rec, r.saldo, esc(r.unit), esc(r.subtotal), esc(r.obs),
+  ]);
   const header = '<div class="doc-title">Pedido de Compra — '+esc(fmtDate(p.dataPedido))+'</div>';
-  return header + htmlCamposImpressao(campos) + htmlTabelaImpressao(colunas, linhas);
+  return header + htmlCamposImpressao(campos) + htmlTabelaImpressao(colunas, linhas, 'doc-table-compra', [0,1,2,3,4,5,6,7,8,9,10,11]);
 }
 
 function montarImpressaoFatura(){
