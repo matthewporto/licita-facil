@@ -4482,7 +4482,11 @@ function nfcAbrirVinculo(chaves){
         <div class="field" style="margin-top:12px"><label><input type="radio" name="nfc-modo" value="novo" onchange="nfcVincModo()"> Criar um novo item no Custo/Mínimo</label>
           <div id="nfc-vinc-novo" style="display:none">
             <input id="nfc-vinc-nome" value="${esc(maisRecente.item.descricao)}" placeholder="Nome do item" style="margin:6px 0 0">
-            <p style="font-size:.72rem;color:var(--ink-faint);margin:2px 0 0">O item novo já nasce com Valor do item ${nfcMoeda4(base.valor)} e IPI ${base.ipi}% (da nota mais recente: NF ${esc(maisRecente.nota.numero)}, ${fmtDate(maisRecente.nota.dataEmissao)}). Margem padrão 25%.</p>
+            <div style="display:flex;gap:8px;margin-top:6px">
+              <input id="nfc-vinc-fabricante" value="${esc(nfcFabricanteSugerido(maisRecente.nota))}" placeholder="Fabricante" style="flex:1">
+              <input id="nfc-vinc-marca" value="${esc(nfcMarcaDoItem(maisRecente.nota, maisRecente.item) || nfcFabricanteSugerido(maisRecente.nota))}" placeholder="Marca" style="flex:1">
+            </div>
+            <p style="font-size:.72rem;color:var(--ink-faint);margin:2px 0 0">O item novo já nasce com fabricante e marca (editáveis acima), Valor do item ${nfcMoeda4(base.valor)} e IPI ${base.ipi}% (da nota mais recente: NF ${esc(maisRecente.nota.numero)}, ${fmtDate(maisRecente.nota.dataEmissao)}). Margem padrão 25%.</p>
           </div>
         </div>
       </div>
@@ -4492,6 +4496,13 @@ function nfcAbrirVinculo(chaves){
       </div>
     </div>`);
   nfcVincBuscar();
+}
+// Fabricante sugerido para um item novo do Custo/Mínimo: nome fantasia do emitente da nota (ou a razão social sem o sufixo societário).
+function nfcFabricanteSugerido(nota){
+  const fant = String(nota.emitenteFantasia||'').trim();
+  if(fant) return fant.toUpperCase();
+  return String(nota.emitenteNome||'').toUpperCase().replace(/[.,]/g,' ')
+    .split(/\s+/).filter(w=>w && !/^(LTDA|EIRELI|EPP|S\/A|SA|ME|MEI|IND|INDUSTRIA|INDÚSTRIA|COM|COMERCIO|COMÉRCIO|E|DE|DO|DA)$/.test(w)).join(' ').trim();
 }
 function nfcVincModo(){
   const novo = document.querySelector('input[name="nfc-modo"]:checked').value==='novo';
@@ -4522,7 +4533,11 @@ async function nfcConfirmarVinculo(){
     const nome = document.getElementById('nfc-vinc-nome').value.trim();
     if(!nome){ toast('Informe o nome do novo item.', 'crit'); return; }
     const base = nfcBaseCusto(regs.reduce((a,b)=>nfcMaisRecente(a,b), null).item);
-    novoItem = { item:nome, fabricante:'', marca:'', custo:base.valor||null, frete:null, ipi:base.ipi||null, difal:null, outraDisp:null, margemVenda:25, numeroUnidades:null, dataAtualizacao:todayISO() };
+    const fabEl = document.getElementById('nfc-vinc-fabricante'), marcaEl = document.getElementById('nfc-vinc-marca');
+    const recente = regs.reduce((a,b)=>nfcMaisRecente(a,b), null);
+    const fabricante = (fabEl ? fabEl.value : nfcFabricanteSugerido(recente.nota)).trim();
+    const marca = (marcaEl ? marcaEl.value : (nfcMarcaDoItem(recente.nota, recente.item)||fabricante)).trim();
+    novoItem = { item:nome, fabricante, marca, custo:base.valor||null, frete:null, ipi:base.ipi||null, difal:null, outraDisp:null, margemVenda:25, numeroUnidades:null, dataAtualizacao:todayISO() };
     custoId = state.db.collection('custosMinimos').doc().id;
   }else{
     const sel = document.querySelector('input[name="nfc-custo"]:checked');
