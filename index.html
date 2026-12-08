@@ -7551,7 +7551,7 @@ function renderCotacoesFrete(){
       <div class="actions">${podeAcao('cotacoesFrete','criar')?`<button class="btn btn-primary" onclick="openCotacaoFreteForm()">${ICONS.plus}Nova cotação</button>`:''}</div>
     </div>
     <div class="toolbar">
-      <div class="search">${ICONS.search}<input placeholder="Buscar por destino, NF ou observações..." value="${esc(state.cotacaoFreteSearch)}" oninput="state.cotacaoFreteSearch=this.value; render();"></div>
+      <div class="search">${ICONS.search}<input id="cotacaofrete-search-input" placeholder="Buscar por destino, NF ou observações..." value="${esc(state.cotacaoFreteSearch)}" oninput="state.cotacaoFreteSearch=this.value; render();"></div>
       <select class="filter" onchange="state.cotacaoFreteEntregueFilter=this.value; render();">
         <option value="todas" ${state.cotacaoFreteEntregueFilter==='todas'?'selected':''}>Todas as cotações</option>
         <option value="pendentes" ${state.cotacaoFreteEntregueFilter==='pendentes'?'selected':''}>Não entregues</option>
