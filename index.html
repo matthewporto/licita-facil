@@ -330,6 +330,7 @@ td.wrap-desc, .wrap-desc{ min-width:200px; max-width:320px; white-space:normal; 
 <script src="https://cdn.jsdelivr.net/npm/firebase@12.18.0/firebase-app-compat.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/firebase@12.18.0/firebase-firestore-compat.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/firebase@12.18.0/firebase-auth-compat.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/firebase@12.18.0/firebase-app-check-compat.js"></script>
 <script>
 const ICONS = {
   grid:'<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="2.5" y="2.5" width="6.5" height="6.5" rx="1.2"/><rect x="11" y="2.5" width="6.5" height="6.5" rx="1.2"/><rect x="2.5" y="11" width="6.5" height="6.5" rx="1.2"/><rect x="11" y="11" width="6.5" height="6.5" rx="1.2"/></svg>',
@@ -452,6 +453,7 @@ const state = {
   saldoPendenteFaturamentoSearch:'', saldoPendenteFaturamentoEmpresaFilter:'todas', saldoPendenteFaturamentoSelecaoFilter:'todos',
   unsubAtas:null, unsubOrgaos:null, unsubItens:null, unsubPedidos:null, unsubEmpresas:null, unsubPedidosCompra:null, unsubFaturas:null, unsubDespesas:null, unsubLocaisEntrega:null, unsubCustosMinimos:null, unsubUsuarios:null, unsubLembretes:null, unsubFinanceiro:null, unsubTransportadoras:null, unsubCotacoesFrete:null, unsubControlePedidos:null, unsubNotasCompra:null, unsubVinculosCusto:null, unsubMarcasNfc:null,
   nome: localStorage.getItem('semfalta_nome') || '',
+  authPronto:false, autenticando:false, usuarioLogado:null, authUser:null, semAcesso:false, unsubUsuarioLogado:null,
   autenticado: false,
 };
 
@@ -619,13 +621,24 @@ async function dbCall(promise, successMsg){
   }
 }
 
+function toastFalhaLeitura(err, msg){
+  // Módulos que o usuário não pode ver são bloqueados pelas regras do servidor: não é erro, não avisa.
+  if(err && (err.code==='permission-denied' || /insufficient permissions/i.test(err.message||''))) return;
+  toast(msg, 'crit');
+}
 function setNome(v){
   state.nome = v;
   localStorage.setItem('semfalta_nome', v);
 }
 
+// Único administrador: só ele cria, edita, desativa ou exclui usuários (também travado nas regras do Firestore).
+const ADMIN_EMAIL = 'adm.portoatacadista@gmail.com';
+function souAdmin(){
+  const u = state.usuarioLogado, a = state.authUser;
+  return !!(u && a && u.admin===true && u.ativo!==false && (a.email||'').toLowerCase()===ADMIN_EMAIL);
+}
 function usuarioAtual(){
-  return state.usuarios.find(u=>(u.nome||'').trim().toLowerCase()===(state.nome||'').trim().toLowerCase());
+  return state.usuarioLogado || null;
 }
 function permissoesTotaisModulo(modulo){
   const obj = {ver:true};
@@ -634,12 +647,9 @@ function permissoesTotaisModulo(modulo){
 }
 function permissoesModulo(modulo){
   const u = usuarioAtual();
-  if(!u) return permissoesTotaisModulo(modulo);
-  if(!u.permissoes && u.nivelAcesso==='Administrador') return permissoesTotaisModulo(modulo);
-  // Módulo criado depois do cadastro do usuário (chave ausente): quem administra usuários recebe acesso total.
-  if(u.permissoes && u.permissoes[modulo]===undefined && (modulo==='notasCompra'||modulo==='controleManual'||modulo==='relatorioNF') && u.permissoes.usuarios && u.permissoes.usuarios.ver) return permissoesTotaisModulo(modulo);
-  const p = (u.permissoes && u.permissoes[modulo]) || {};
-  return p;
+  if(!u) return {};            // sem usuário liberado: nenhum acesso (as regras do Firestore também bloqueiam)
+  if(modulo==='usuarios') return souAdmin() ? permissoesTotaisModulo('usuarios') : {};   // independe das permissões gravadas
+  return (u.permissoes && u.permissoes[modulo]) || {};
 }
 function podeVerModulo(modulo){
   return !!permissoesModulo(modulo).ver;
@@ -654,24 +664,8 @@ function exigirPermissaoAcao(modulo, acao){
   return false;
 }
 
-function gerarSalt(){
-  const arr = new Uint8Array(16);
-  crypto.getRandomValues(arr);
-  return Array.from(arr).map(b=>b.toString(16).padStart(2,'0')).join('');
-}
-async function hashSenha(senha, salt){
-  const enc = new TextEncoder();
-  const data = enc.encode(salt+':'+senha);
-  const hashBuffer = await crypto.subtle.digest('SHA-256', data);
-  return Array.from(new Uint8Array(hashBuffer)).map(b=>b.toString(16).padStart(2,'0')).join('');
-}
-async function verificarLogin(nome, senha){
-  const usuario = state.usuarios.find(u=>(u.nome||'').trim().toLowerCase()===(nome||'').trim().toLowerCase());
-  if(!usuario || !usuario.senhaHash || !usuario.senhaSalt) return false;
-  const hash = await hashSenha(senha, usuario.senhaSalt);
-  return hash===usuario.senhaHash;
-}
 function iniciarModulosPosLogin(){
+  if(podeVerModulo('usuarios')) subscribeUsuarios();
   subscribeAtas();
   subscribeOrgaos();
   subscribePedidos();
@@ -691,49 +685,116 @@ function iniciarModulosPosLogin(){
   subscribeVinculosCusto();
   subscribeMarcasNfc();
 }
+// ---------- Autenticação (Firebase Authentication, e-mail e senha) ----------
+const SENHA_MIN = 8;
+function mensagemErroAuth(e){
+  const c = (e && e.code) || '';
+  if(c==='auth/invalid-credential' || c==='auth/wrong-password' || c==='auth/user-not-found' || c==='auth/invalid-email') return 'E-mail ou senha incorretos.';
+  if(c==='auth/too-many-requests') return 'Muitas tentativas. Aguarde alguns minutos ou use "Esqueci minha senha".';
+  if(c==='auth/user-disabled') return 'Este acesso foi desativado. Fale com o administrador.';
+  if(c==='auth/network-request-failed') return 'Sem conexão com a internet.';
+  if(c==='auth/email-already-in-use') return 'Já existe uma conta com este e-mail no Firebase Authentication (veja o passo a passo da migração).';
+  if(c==='auth/weak-password' || c==='auth/password-does-not-meet-requirements') return 'Senha fraca. Use ao menos '+SENHA_MIN+' caracteres, com letras e números.';
+  return 'Não foi possível entrar ('+(c||(e&&e.message)||'erro desconhecido')+').';
+}
 async function tentarLogin(){
-  const nome = document.getElementById('login-nome-input').value.trim();
+  const email = document.getElementById('login-email-input').value.trim();
   const senha = document.getElementById('login-senha-input').value;
   const erroEl = document.getElementById('login-erro');
-  if(!nome || !senha){ if(erroEl) erroEl.textContent = 'Preencha usuário e senha.'; return; }
-  const ok = await verificarLogin(nome, senha);
-  if(!ok){ if(erroEl) erroEl.textContent = 'Usuário ou senha incorretos.'; return; }
-  localStorage.setItem('semfalta_sessao', nome);
-  state.autenticado = true;
-  setNome(nome);
-  iniciarModulosPosLogin();
-  render();
+  if(erroEl){ erroEl.style.color = 'var(--crit)'; erroEl.textContent = ''; }
+  if(!email || !senha){ if(erroEl) erroEl.textContent = 'Preencha e-mail e senha.'; return; }
+  try{
+    await firebase.auth().signInWithEmailAndPassword(email, senha);
+  }catch(e){
+    if(erroEl) erroEl.textContent = mensagemErroAuth(e);
+  }
 }
-async function criarPrimeiroAdmin(){
-  const nome = document.getElementById('onboard-nome-input').value.trim();
-  const senha = document.getElementById('onboard-senha-input').value;
-  const confirmar = document.getElementById('onboard-confirmar-input').value;
-  const erroEl = document.getElementById('onboard-erro');
-  if(!nome || !senha){ if(erroEl) erroEl.textContent = 'Preencha nome e senha.'; return; }
-  if(senha.length<4){ if(erroEl) erroEl.textContent = 'Use uma senha com pelo menos 4 caracteres.'; return; }
-  if(senha!==confirmar){ if(erroEl) erroEl.textContent = 'As senhas não coincidem.'; return; }
-  const salt = gerarSalt();
-  const hash = await hashSenha(senha, salt);
-  const permissoesTotais = {};
-  MODULOS_PERMISSAO.forEach(m=>{ permissoesTotais[m] = permissoesTotaisModulo(m); });
-  await state.db.collection('usuarios').add({
-    nome, email:'', telefone:'', permissoes:permissoesTotais, senhaSalt:salt, senhaHash:hash,
-    criadoEm: new Date().toISOString(),
-  });
-  localStorage.setItem('semfalta_sessao', nome);
-  state.autenticado = true;
-  setNome(nome);
-  iniciarModulosPosLogin();
+async function esqueciSenha(){
+  const email = (document.getElementById('login-email-input')||{value:''}).value.trim();
+  const erroEl = document.getElementById('login-erro');
+  if(!email){ if(erroEl){ erroEl.style.color='var(--crit)'; erroEl.textContent='Digite seu e-mail e clique em "Esqueci minha senha".'; } return; }
+  try{ await firebase.auth().sendPasswordResetEmail(email); }catch(e){ console.warn(e); }
+  // Mesma resposta exista ou não a conta (não revela quais e-mails estão cadastrados).
+  if(erroEl){ erroEl.style.color='var(--ok)'; erroEl.textContent='Se este e-mail estiver cadastrado, você receberá um link para criar uma nova senha.'; }
+}
+async function alterarMinhaSenha(){
+  const email = state.authUser && state.authUser.email;
+  if(!email){ toast('Esta conta não tem e-mail para redefinir a senha.', 'crit'); return; }
+  const ok = await confirmDialog('Enviar um e-mail para '+email+' com o link para criar uma nova senha?');
+  if(!ok) return;
+  try{ await firebase.auth().sendPasswordResetEmail(email); toast('E-mail enviado para '+email+'.'); }
+  catch(e){ toast(mensagemErroAuth(e), 'crit'); }
+}
+async function enviarRedefinicaoSenha(email){
+  if(!email){ toast('Este usuário não tem e-mail cadastrado.', 'crit'); return; }
+  try{ await firebase.auth().sendPasswordResetEmail(email); toast('E-mail de redefinição enviado para '+email+'.'); }
+  catch(e){ toast(mensagemErroAuth(e), 'crit'); }
+}
+// Cria a conta de outro usuário sem derrubar a sessão do administrador (usa um app Firebase secundário).
+async function criarContaAuth(email, senha){
+  const app2 = firebase.initializeApp(FIREBASE_CONFIG, 'sec'+Date.now());
+  try{
+    const cred = await app2.auth().createUserWithEmailAndPassword(email, senha);
+    const uid = cred.user.uid;
+    await app2.auth().signOut();
+    return uid;
+  } finally { try{ await app2.delete(); }catch(e){} }
+}
+function iniciarAppCheck(){
+  try{
+    if(typeof firebase.appCheck!=='function' || !APPCHECK_SITE_KEY) return;
+    // Em localhost usa um token de depuração (cadastrado no console do Firebase); nunca é gravado no código.
+    if(['localhost','127.0.0.1'].includes(location.hostname)){
+      self.FIREBASE_APPCHECK_DEBUG_TOKEN = localStorage.getItem('licita_appcheck_debug') || true;
+    }
+    firebase.appCheck().activate(APPCHECK_SITE_KEY, true);
+  }catch(e){ console.warn('App Check indisponível:', e); }
+}
+function onAuthChanged(user){
+  if(state.unsubUsuarioLogado){ state.unsubUsuarioLogado(); state.unsubUsuarioLogado = null; }
+  state.authPronto = true;
+  if(user && user.isAnonymous){ firebase.auth().signOut().catch(()=>{}); return; } // sessão anônima antiga não vale mais
+  if(!user){
+    state.authUser = null; state.autenticando = false; state.semAcesso = false;
+    limparSessaoLocal();
+    return;
+  }
+  state.authUser = user;
+  state.autenticando = true;
   render();
-  toast('Administrador criado. Bem-vindo(a)!');
+  let primeira = true;
+  // Quem pode entrar e o que pode fazer vem do documento usuarios/{uid}, que só um administrador consegue gravar (regras do Firestore).
+  state.unsubUsuarioLogado = state.db.doc('usuarios/'+user.uid).onSnapshot(snap=>{
+    state.autenticando = false;
+    const d = snap.exists ? {id:snap.id, ...snap.data()} : null;
+    if(!d || d.ativo===false){
+      state.usuarioLogado = null; state.autenticado = false; state.semAcesso = true;
+      render();
+      return;
+    }
+    state.usuarioLogado = d;
+    state.semAcesso = false;
+    state.autenticado = true;
+    setNome(d.nome || user.email || '');
+    if(primeira){ primeira = false; iniciarModulosPosLogin(); }
+    render();
+  }, err=>{
+    console.error(err);
+    state.autenticando = false; state.usuarioLogado = null; state.autenticado = false; state.semAcesso = true;
+    render();
+  });
 }
 function fazerLogout(){
+  firebase.auth().signOut().catch(e=>console.error(e));
+}
+function limparSessaoLocal(){
   localStorage.removeItem('semfalta_sessao');
   [state.unsubAtas, state.unsubOrgaos, state.unsubPedidos, state.unsubEmpresas, state.unsubPedidosCompra, state.unsubFaturas, state.unsubDespesas, state.unsubCustosMinimos, state.unsubLembretes, state.unsubFinanceiro, state.unsubControlePedidos, state.unsubControleManual, state.unsubNotasCompra, state.unsubVinculosCusto, state.unsubMarcasNfc].forEach(u=>{ if(u) u(); });
   state.controleManual=[]; state.cmanSelecao=new Set(); state.relatorioNF=[]; state.relatorioNFPgtos=[]; state.relatorioNFConfig={}; state.rnfSelecao=new Set(); (state.unsubRelatorioNF||[]).forEach(u=>{ if(u) u(); }); state.unsubRelatorioNF=[]; state.notasCompra=[]; state.vinculosCusto=[]; state.marcasNfc=[]; state.nfcSelecao=new Set();
   state.atas=[]; state.orgaos=[]; state.pedidos=[]; state.empresas=[]; state.pedidosCompra=[]; state.faturas=[]; state.despesas=[]; state.custosMinimos=[]; state.lembretes=[]; state.financeiro=[]; state.controlePedidos=[];
   state.lembreteAlertaMostrado = false;
-  state.autenticado = false;
+  state.autenticado = false; state.usuarioLogado = null; state.usuarios = [];
+  if(state.unsubUsuarios){ state.unsubUsuarios(); state.unsubUsuarios = null; }
   state.view = 'painel';
   state.mobileNavOpen = false;
   render();
@@ -805,6 +866,10 @@ const FIREBASE_CONFIG = {
   appId: "1:384494208628:web:e06f1a5d4e101efd55b321",
 };
 
+// Chave pública (site key) do reCAPTCHA v3 usada pelo Firebase App Check. Cole aqui a chave gerada no console (passo a passo, etapa 6).
+// Enquanto estiver vazia o App Check fica desligado no site.
+const APPCHECK_SITE_KEY = '';
+
 function criarDownloadsLocal(){
   return {
     save: async({filename, data})=>{
@@ -831,7 +896,7 @@ async function init(){
   }
   try{
     firebase.initializeApp(FIREBASE_CONFIG);
-    await firebase.auth().signInAnonymously();
+    iniciarAppCheck();
     state.db = firebase.firestore();
   }catch(e){
     console.error(e);
@@ -840,13 +905,8 @@ async function init(){
     return;
   }
   state.dbReady = true;
-  subscribeUsuarios();
-  const sessao = localStorage.getItem('semfalta_sessao');
-  if(sessao){
-    state.autenticado = true;
-    setNome(sessao);
-    iniciarModulosPosLogin();
-  }
+  localStorage.removeItem('semfalta_sessao'); // resto do login antigo (sem senha); não vale mais
+  firebase.auth().onAuthStateChanged(onAuthChanged);
   render();
 }
 
@@ -855,53 +915,53 @@ function subscribeAtas(){
   state.unsubAtas = state.db.collection('atas').onSnapshot(snap=>{
     state.atas = snap.docs.map(d=>({id:d.id, ...d.data()}));
     render();
-  }, err=>{ console.error(err); toast('Falha ao carregar atas.', 'crit'); });
+  }, err=>{ console.error(err); toastFalhaLeitura(err, 'Falha ao carregar atas.'); });
 }
 function subscribeOrgaos(){
   if(state.unsubOrgaos) state.unsubOrgaos();
   state.unsubOrgaos = state.db.collection('orgaos').onSnapshot(snap=>{
     state.orgaos = snap.docs.map(d=>({id:d.id, ...d.data()}));
     render();
-  }, err=>{ console.error(err); toast('Falha ao carregar órgãos.', 'crit'); });
+  }, err=>{ console.error(err); toastFalhaLeitura(err, 'Falha ao carregar órgãos.'); });
 }
 function subscribeEmpresas(){
   if(state.unsubEmpresas) state.unsubEmpresas();
   state.unsubEmpresas = state.db.collection('empresas').onSnapshot(snap=>{
     state.empresas = snap.docs.map(d=>({id:d.id, ...d.data()}));
     render();
-  }, err=>{ console.error(err); toast('Falha ao carregar empresas.', 'crit'); });
+  }, err=>{ console.error(err); toastFalhaLeitura(err, 'Falha ao carregar empresas.'); });
 }
 function subscribeTransportadoras(){
   if(state.unsubTransportadoras) state.unsubTransportadoras();
   state.unsubTransportadoras = state.db.collection('transportadoras').onSnapshot(snap=>{
     state.transportadoras = snap.docs.map(d=>({id:d.id, ...d.data()}));
     render();
-  }, err=>{ console.error(err); toast('Falha ao carregar transportadoras.', 'crit'); });
+  }, err=>{ console.error(err); toastFalhaLeitura(err, 'Falha ao carregar transportadoras.'); });
 }
 function subscribeCotacoesFrete(){
   if(state.unsubCotacoesFrete) state.unsubCotacoesFrete();
   state.unsubCotacoesFrete = state.db.collection('cotacoesFrete').onSnapshot(snap=>{
     state.cotacoesFrete = snap.docs.map(d=>({id:d.id, ...d.data()}));
     render();
-  }, err=>{ console.error(err); toast('Falha ao carregar cotações de frete.', 'crit'); });
+  }, err=>{ console.error(err); toastFalhaLeitura(err, 'Falha ao carregar cotações de frete.'); });
 }
 function subscribeControlePedidos(){
   if(state.unsubControlePedidos) state.unsubControlePedidos();
   state.unsubControlePedidos = state.db.collection('controlePedidos').onSnapshot(snap=>{
     state.controlePedidos = snap.docs.map(d=>({id:d.id, ...d.data()}));
     render();
-  }, err=>{ console.error(err); toast('Falha ao carregar o controle de pedidos.', 'crit'); });
+  }, err=>{ console.error(err); toastFalhaLeitura(err, 'Falha ao carregar o controle de pedidos.'); });
 }
 function subscribeControleManual(){
   if(state.unsubControleManual) state.unsubControleManual();
   state.unsubControleManual = state.db.collection('controleManual').onSnapshot(snap=>{
     state.controleManual = snap.docs.map(d=>({id:d.id, ...d.data()}));
     render();
-  }, err=>{ console.error(err); toast('Falha ao carregar os pedidos de compra manual.', 'crit'); });
+  }, err=>{ console.error(err); toastFalhaLeitura(err, 'Falha ao carregar os pedidos de compra manual.'); });
 }
 function subscribeRelatorioNF(){
   (state.unsubRelatorioNF||[]).forEach(u=>{ if(u) u(); });
-  const falha = ()=>err=>{ console.error(err); toast('Falha ao carregar o Relatório de Notas Fiscais.', 'crit'); };
+  const falha = ()=>err=>{ console.error(err); toastFalhaLeitura(err, 'Falha ao carregar o Relatório de Notas Fiscais.'); };
   state.unsubRelatorioNF = [
     state.db.collection('relatorioNF').onSnapshot(snap=>{ state.relatorioNF = snap.docs.map(d=>({id:d.id, ...d.data()})); render(); }, falha()),
     state.db.collection('relatorioNFPgtos').onSnapshot(snap=>{ state.relatorioNFPgtos = snap.docs.map(d=>({id:d.id, ...d.data()})); render(); }, falha()),
@@ -913,7 +973,7 @@ function subscribePedidosCompra(){
   state.unsubPedidosCompra = state.db.collection('pedidosCompra').onSnapshot(snap=>{
     state.pedidosCompra = snap.docs.map(d=>({id:d.id, ...d.data()}));
     render();
-  }, err=>{ console.error(err); toast('Falha ao carregar pedidos de compra.', 'crit'); });
+  }, err=>{ console.error(err); toastFalhaLeitura(err, 'Falha ao carregar pedidos de compra.'); });
 }
 async function loadPedidoCompraItens(id){
   if(!id){ state.currentPedidoCompraItens=[]; return; }
@@ -934,35 +994,35 @@ function subscribeFaturas(){
   state.unsubFaturas = state.db.collection('faturas').onSnapshot(snap=>{
     state.faturas = snap.docs.map(d=>({id:d.id, ...d.data()}));
     render();
-  }, err=>{ console.error(err); toast('Falha ao carregar faturas.', 'crit'); });
+  }, err=>{ console.error(err); toastFalhaLeitura(err, 'Falha ao carregar faturas.'); });
 }
 function subscribeDespesas(){
   if(state.unsubDespesas) state.unsubDespesas();
   state.unsubDespesas = state.db.collection('despesas').onSnapshot(snap=>{
     state.despesas = snap.docs.map(d=>({id:d.id, ...d.data()}));
     render();
-  }, err=>{ console.error(err); toast('Falha ao carregar despesas.', 'crit'); });
+  }, err=>{ console.error(err); toastFalhaLeitura(err, 'Falha ao carregar despesas.'); });
 }
 function subscribeCustosMinimos(){
   if(state.unsubCustosMinimos) state.unsubCustosMinimos();
   state.unsubCustosMinimos = state.db.collection('custosMinimos').onSnapshot(snap=>{
     state.custosMinimos = snap.docs.map(d=>({id:d.id, ...d.data()}));
     render();
-  }, err=>{ console.error(err); toast('Falha ao carregar custos/mínimos.', 'crit'); });
+  }, err=>{ console.error(err); toastFalhaLeitura(err, 'Falha ao carregar custos/mínimos.'); });
 }
 function subscribeNotasCompra(){
   if(state.unsubNotasCompra) state.unsubNotasCompra();
   state.unsubNotasCompra = state.db.collection('notasCompra').onSnapshot(snap=>{
     state.notasCompra = snap.docs.map(d=>({id:d.id, ...d.data()}));
     render();
-  }, err=>{ console.error(err); toast('Falha ao carregar notas de compra.', 'crit'); });
+  }, err=>{ console.error(err); toastFalhaLeitura(err, 'Falha ao carregar notas de compra.'); });
 }
 function subscribeVinculosCusto(){
   if(state.unsubVinculosCusto) state.unsubVinculosCusto();
   state.unsubVinculosCusto = state.db.collection('vinculosCusto').onSnapshot(snap=>{
     state.vinculosCusto = snap.docs.map(d=>({id:d.id, ...d.data()}));
     render();
-  }, err=>{ console.error(err); toast('Falha ao carregar vínculos de custo.', 'crit'); });
+  }, err=>{ console.error(err); toastFalhaLeitura(err, 'Falha ao carregar vínculos de custo.'); });
 }
 function subscribeMarcasNfc(){
   if(state.unsubMarcasNfc) state.unsubMarcasNfc();
@@ -970,14 +1030,14 @@ function subscribeMarcasNfc(){
     state.marcasNfc = snap.docs.map(d=>({id:d.id, ...d.data()}));
     const a = document.activeElement;
     if(!(a && a.classList && a.classList.contains('nfc-marca-input'))) render();
-  }, err=>{ console.error(err); toast('Falha ao carregar marcas das notas de compra.', 'crit'); });
+  }, err=>{ console.error(err); toastFalhaLeitura(err, 'Falha ao carregar marcas das notas de compra.'); });
 }
 function subscribeFinanceiro(){
   if(state.unsubFinanceiro) state.unsubFinanceiro();
   state.unsubFinanceiro = state.db.collection('financeiro').onSnapshot(snap=>{
     state.financeiro = snap.docs.map(d=>({id:d.id, ...d.data()}));
     render();
-  }, err=>{ console.error(err); toast('Falha ao carregar o Financeiro.', 'crit'); });
+  }, err=>{ console.error(err); toastFalhaLeitura(err, 'Falha ao carregar o Financeiro.'); });
 }
 function subscribeLembretes(){
   if(state.unsubLembretes) state.unsubLembretes();
@@ -989,14 +1049,14 @@ function subscribeLembretes(){
       if(n>0) toast(n===1 ? '1 lembrete pedindo atenção.' : n+' lembretes pedindo atenção.', 'crit');
     }
     render();
-  }, err=>{ console.error(err); toast('Falha ao carregar lembretes.', 'crit'); });
+  }, err=>{ console.error(err); toastFalhaLeitura(err, 'Falha ao carregar lembretes.'); });
 }
 function subscribeUsuarios(){
   if(state.unsubUsuarios) state.unsubUsuarios();
   state.unsubUsuarios = state.db.collection('usuarios').onSnapshot(snap=>{
     state.usuarios = snap.docs.map(d=>({id:d.id, ...d.data()}));
     render();
-  }, err=>{ console.error(err); toast('Falha ao carregar usuários.', 'crit'); });
+  }, err=>{ console.error(err); toastFalhaLeitura(err, 'Falha ao carregar usuários.'); });
 }
 async function loadFaturaItens(id){
   if(!id){ state.currentFaturaItens=[]; return; }
@@ -1012,7 +1072,7 @@ function subscribeItens(ataId){
   state.unsubItens = state.db.collection('atas/'+ataId+'/itens').onSnapshot(snap=>{
     state.currentItens = snap.docs.map(d=>({id:d.id, ...d.data()}));
     render();
-  }, err=>{ console.error(err); toast('Falha ao carregar itens.', 'crit'); });
+  }, err=>{ console.error(err); toastFalhaLeitura(err, 'Falha ao carregar itens.'); });
 }
 function subscribeLocaisEntrega(orgaoId){
   if(state.unsubLocaisEntrega) state.unsubLocaisEntrega();
@@ -1020,14 +1080,14 @@ function subscribeLocaisEntrega(orgaoId){
   state.unsubLocaisEntrega = state.db.collection('orgaos/'+orgaoId+'/locaisEntrega').onSnapshot(snap=>{
     state.currentLocaisEntrega = snap.docs.map(d=>({id:d.id, ...d.data()}));
     render();
-  }, err=>{ console.error(err); toast('Falha ao carregar locais de entrega.', 'crit'); });
+  }, err=>{ console.error(err); toastFalhaLeitura(err, 'Falha ao carregar locais de entrega.'); });
 }
 function subscribePedidos(){
   if(state.unsubPedidos) state.unsubPedidos();
   state.unsubPedidos = state.db.collection('pedidos').onSnapshot(snap=>{
     state.pedidos = snap.docs.map(d=>({id:d.id, ...d.data()}));
     render();
-  }, err=>{ console.error(err); toast('Falha ao carregar pedidos.', 'crit'); });
+  }, err=>{ console.error(err); toastFalhaLeitura(err, 'Falha ao carregar pedidos.'); });
 }
 async function loadPedidoItens(pedidoId){
   if(!pedidoId){ state.currentPedidoItens=[]; return; }
@@ -4920,9 +4980,9 @@ async function deleteLembrete(id){
 }
 
 function usuarioById(id){ return state.usuarios.find(u=>u.id===id); }
-async function createUsuario(data){
+async function createUsuario(uid, data){
   if(!exigirPermissaoAcao('usuarios','criar')) return;
-  await dbCall(state.db.collection('usuarios').add(data), 'Usuário cadastrado.');
+  await dbCall(state.db.doc('usuarios/'+uid).set(data), 'Usuário cadastrado.');
 }
 async function updateUsuario(id, data){
   if(!exigirPermissaoAcao('usuarios','editar')) return;
@@ -4930,7 +4990,8 @@ async function updateUsuario(id, data){
 }
 async function deleteUsuario(id){
   if(!exigirPermissaoAcao('usuarios','excluir')) return;
-  const ok = await confirmDialog('Excluir este usuário do cadastro?');
+  if(state.authUser && id===state.authUser.uid){ toast('Você não pode excluir o seu próprio usuário.', 'crit'); return; }
+  const ok = await confirmDialog('Excluir este usuário do cadastro? Ele perde o acesso ao sistema (a conta de login continua existindo no Firebase e pode ser apagada no console).');
   if(!ok) return;
   await dbCall(state.db.doc('usuarios/'+id).delete(), 'Usuário excluído.');
 }
@@ -5370,6 +5431,9 @@ function openUsuarioForm(existing){
     permAtuais[m] = { ver: !!existente.ver };
     (MODULO_ACOES[m]||[]).forEach(a=>{ permAtuais[m][a] = !!existente[a]; });
   });
+  // Gestão de usuários não é concedida por permissão: é exclusiva do administrador.
+  permAtuais.usuarios = { ver:false };
+  (MODULO_ACOES.usuarios||[]).forEach(a=>{ permAtuais.usuarios[a] = false; });
   openPanel(`
     <div class="panel" style="width:min(760px,100%)">
       <div class="panel-header">
@@ -5381,25 +5445,31 @@ function openUsuarioForm(existing){
           <div class="field span2"><label>Nome</label>
             <input name="nome" value="${esc(u.nome)}" required>
           </div>
-          <div class="field"><label>E-mail</label>
-            <input type="email" name="email" value="${esc(u.email)}">
+          <div class="field"><label>E-mail (é o login)</label>
+            <input type="email" name="email" value="${esc(u.email)}" ${existing?'readonly':'required'}>
           </div>
           <div class="field"><label>Telefone</label>
             <input name="telefone" value="${esc(u.telefone)}">
           </div>
-          <div class="field"><label>${existing?'Nova senha':'Senha'}</label>
-            <input type="password" id="usuario-senha-input" autocomplete="new-password" ${existing?'placeholder="Deixe em branco para manter"':'required'}>
+          ${existing ? `
+          <div class="field span2"><label>Senha</label>
+            <div><button type="button" class="btn btn-ghost" onclick="enviarRedefinicaoSenha('${esc(u.email)}')">Enviar e-mail para redefinir a senha</button></div>
+          </div>
+          <div class="field span2"><label style="display:flex;align-items:center;gap:8px;font-weight:500"><input type="checkbox" name="ativo" ${u.ativo===false?'':'checked'} style="width:auto">Acesso ativo (desmarque para bloquear o login sem excluir o usuário)</label></div>
+          ` : `
+          <div class="field"><label>Senha (mínimo ${SENHA_MIN} caracteres)</label>
+            <input type="password" id="usuario-senha-input" autocomplete="new-password" minlength="${SENHA_MIN}" required>
           </div>
           <div class="field"><label>Confirmar senha</label>
-            <input type="password" id="usuario-senha-confirmar-input" autocomplete="new-password" ${existing?'':'required'}>
-          </div>
+            <input type="password" id="usuario-senha-confirmar-input" autocomplete="new-password" minlength="${SENHA_MIN}" required>
+          </div>`}
         </div>
         <p id="usuario-senha-erro" style="font-size:.8rem;color:var(--crit);min-height:1.2em;margin:8px 0 0"></p>
         <div class="field" style="margin-top:6px">
           <label>Permissões por módulo</label>
-          <p style="font-size:.72rem;color:var(--ink-faint);margin:2px 0 8px">Ligue "Ver módulo" para ele aparecer no menu deste usuário e escolha, em balões, exatamente as ações permitidas em cada um.</p>
+          <p style="font-size:.72rem;color:var(--ink-faint);margin:2px 0 8px">Ligue "Ver módulo" para ele aparecer no menu deste usuário e escolha, em balões, exatamente as ações permitidas em cada um. A gestão de usuários é exclusiva do administrador e não aparece aqui.</p>
           <div class="perm-table" id="usuario-perm-table">
-            ${MODULOS_PERMISSAO.map(m=>`
+            ${MODULOS_PERMISSAO.filter(m=>m!=='usuarios').map(m=>`
               <div class="perm-card ${permAtuais[m].ver?'':'is-off'}" data-modulo="${m}">
                 <div class="perm-card-head">
                   <span class="perm-card-name">${esc(MODULOS_PERMISSAO_LABEL[m])}</span>
@@ -5425,27 +5495,43 @@ function openUsuarioForm(existing){
   document.getElementById('usuario-form-submit').onclick = async ()=>{
     const form = document.getElementById('usuario-form');
     if(!form.reportValidity()) return;
-    const senha = document.getElementById('usuario-senha-input').value;
-    const confirmar = document.getElementById('usuario-senha-confirmar-input').value;
+    if(!exigirPermissaoAcao('usuarios', existing?'editar':'criar')) return;
+    const btn = document.getElementById('usuario-form-submit');
+    if(btn.disabled) return;
     const erroEl = document.getElementById('usuario-senha-erro');
     erroEl.textContent = '';
-    if(senha || confirmar){
-      if(senha.length<4){ erroEl.textContent = 'Use uma senha com pelo menos 4 caracteres.'; return; }
-      if(senha!==confirmar){ erroEl.textContent = 'As senhas não coincidem.'; return; }
-    } else if(!existing){
-      erroEl.textContent = 'Defina uma senha para o novo usuário.'; return;
-    }
     const fd = new FormData(form);
-    const data = Object.fromEntries(fd.entries());
-    data.permissoes = window.__usuarioPermSelecionadas;
-    if(senha){
-      const salt = gerarSalt();
-      data.senhaSalt = salt;
-      data.senhaHash = await hashSenha(senha, salt);
+    const data = {
+      nome: (fd.get('nome')||'').trim(),
+      telefone: fd.get('telefone')||'',
+      permissoes: window.__usuarioPermSelecionadas,
+    };
+    if(existing){
+      data.ativo = fd.get('ativo')==='on';
+      if(state.authUser && existing.id===state.authUser.uid && !data.ativo){ erroEl.textContent = 'Você não pode desativar o seu próprio acesso.'; return; }
+      btn.disabled = true;
+      try{ await updateUsuario(existing.id, data); closePanel(); }catch(e){ btn.disabled = false; }
+      return;
     }
-    if(existing){ await updateUsuario(existing.id, data); }
-    else{ await createUsuario(data); }
-    closePanel();
+    const email = (fd.get('email')||'').trim();
+    const senha = document.getElementById('usuario-senha-input').value;
+    const confirmar = document.getElementById('usuario-senha-confirmar-input').value;
+    if(senha.length<SENHA_MIN){ erroEl.textContent = 'Use uma senha com pelo menos '+SENHA_MIN+' caracteres.'; return; }
+    if(!/[A-Za-z]/.test(senha) || !/[0-9]/.test(senha)){ erroEl.textContent = 'Use letras e números na senha.'; return; }
+    if(senha!==confirmar){ erroEl.textContent = 'As senhas não coincidem.'; return; }
+    btn.disabled = true;
+    let uid;
+    try{ uid = await criarContaAuth(email, senha); }
+    catch(e){ erroEl.textContent = mensagemErroAuth(e); btn.disabled = false; return; }
+    try{
+      data.email = email; data.ativo = true; data.admin = false;
+      data.criadoEm = new Date().toISOString(); data.criadoPor = state.nome||'';
+      await createUsuario(uid, data);
+      closePanel();
+    }catch(e){
+      erroEl.textContent = 'A conta de login foi criada, mas não foi possível liberar o acesso no sistema. Tente salvar de novo ou fale com o suporte.';
+      btn.disabled = false;
+    }
   };
 }
 function alternarPermissaoVer(modulo, marcado){
@@ -5544,7 +5630,10 @@ function renderSidebar(){
         <label>Conectado como</label>
         <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
           <strong style="font-size:.85rem">${esc(state.nome)}</strong>
-          <button type="button" class="btn btn-ghost" style="padding:2px 10px;font-size:.78rem" onclick="fazerLogout()">Sair</button>
+          <span style="display:flex;gap:4px">
+            <button type="button" class="btn btn-ghost" style="padding:2px 10px;font-size:.78rem" onclick="alterarMinhaSenha()">Senha</button>
+            <button type="button" class="btn btn-ghost" style="padding:2px 10px;font-size:.78rem" onclick="fazerLogout()">Sair</button>
+          </span>
         </div>` : `
         <label for="nome-input">Editando como</label>
         <input id="nome-input" value="${esc(state.nome)}" placeholder="Seu nome" onchange="setNome(this.value)">`}
@@ -7656,16 +7745,18 @@ function renderCotacaoFreteDetail(){
 }
 
 function resumoPermissoes(u){
+  if(u.admin===true) return {texto:'Administrador', nivel:'ok'};
+  const MODS = MODULOS_PERMISSAO.filter(m=>m!=='usuarios');
   const p = u.permissoes || {};
-  const modulosVisiveis = MODULOS_PERMISSAO.filter(m=>p[m] && p[m].ver).length;
+  const modulosVisiveis = MODS.filter(m=>p[m] && p[m].ver).length;
   let acoesConcedidas=0, acoesTotais=0;
-  MODULOS_PERMISSAO.forEach(m=>{
+  MODS.forEach(m=>{
     const acoes = MODULO_ACOES[m]||[];
     acoesTotais += acoes.length;
     acoesConcedidas += acoes.filter(a=>p[m] && p[m][a]).length;
   });
   if(modulosVisiveis===0) return {texto:'Sem acesso', nivel:'neutral'};
-  if(modulosVisiveis===MODULOS_PERMISSAO.length && acoesConcedidas===acoesTotais) return {texto:'Acesso total', nivel:'ok'};
+  if(modulosVisiveis===MODS.length && acoesConcedidas===acoesTotais) return {texto:'Acesso total', nivel:'ok'};
   return {texto: modulosVisiveis+' módulo(s) · '+acoesConcedidas+' ação(ões)', nivel:'warn'};
 }
 function renderUsuarios(){
@@ -7674,7 +7765,7 @@ function renderUsuarios(){
       <div><h1>Usuários</h1><div class="sub">Cadastro de usuários e permissões por módulo.</div></div>
       <div class="actions">${podeAcao('usuarios','criar')?`<button class="btn btn-primary" onclick="openUsuarioForm()">${ICONS.plus}Novo usuário</button>`:''}</div>
     </div>
-    <p style="font-size:.82rem;color:var(--ink-soft);margin:-6px 0 12px">As permissões de cada usuário são definidas módulo a módulo. Somente quem tem permissão de "Editar" em Usuários pode gerenciar usuários e permissões.</p>
+    <p style="font-size:.82rem;color:var(--ink-soft);margin:-6px 0 12px">As permissões de cada usuário são definidas módulo a módulo. Somente o administrador pode criar, editar, desativar ou excluir usuários e permissões.</p>
     <div class="card">
       ${state.usuarios.length===0 ? `
       <div class="empty"><h3>Nenhum usuário cadastrado</h3><p>Cadastre as pessoas que usam este sistema e as permissões de cada uma.</p>
@@ -9666,7 +9757,7 @@ function renderLembretes(){
 
 function renderMain(){
   if(state.dbUnavailable){
-    return `<div class="empty"><h3>Não foi possível conectar ao banco de dados</h3><p>Verifique se as credenciais do Firebase (FIREBASE_CONFIG) foram preenchidas corretamente no código, e se o projeto Firebase está com Firestore e Autenticação anônima habilitados.</p></div>`;
+    return `<div class="empty"><h3>Não foi possível conectar ao banco de dados</h3><p>Verifique se as credenciais do Firebase (FIREBASE_CONFIG) foram preenchidas corretamente no código, e se o projeto Firebase está com Firestore e Autenticação por e-mail/senha habilitados.</p></div>`;
   }
   if(!state.dbReady){
     return `<div class="empty"><h3>Carregando…</h3></div>`;
@@ -9702,18 +9793,13 @@ function renderMain(){
 }
 
 function renderLogin(){
-  const temAdminComSenha = state.usuarios.some(u=>u.senhaHash);
-  if(!temAdminComSenha){
+  if(state.semAcesso){
     return `
     <div style="min-height:100vh;width:100%;display:flex;align-items:center;justify-content:center;padding:20px">
       <div class="card" style="max-width:420px;width:100%;padding:28px">
-        <h2 style="margin:0 0 4px">Bem-vindo ao Licita Facil</h2>
-        <p style="font-size:.85rem;color:var(--ink-soft);margin:0 0 20px">Nenhum administrador cadastrado ainda. Crie o primeiro usuário para começar a usar o sistema.</p>
-        <div class="field" style="margin-bottom:12px"><label>Seu nome</label><input id="onboard-nome-input" onkeydown="if(event.key==='Enter') criarPrimeiroAdmin()"></div>
-        <div class="field" style="margin-bottom:12px"><label>Senha</label><input type="password" id="onboard-senha-input" onkeydown="if(event.key==='Enter') criarPrimeiroAdmin()"></div>
-        <div class="field" style="margin-bottom:8px"><label>Confirmar senha</label><input type="password" id="onboard-confirmar-input" onkeydown="if(event.key==='Enter') criarPrimeiroAdmin()"></div>
-        <p id="onboard-erro" style="font-size:.8rem;color:var(--crit);min-height:1.2em;margin:0 0 12px"></p>
-        <button type="button" class="btn btn-primary" style="width:100%" onclick="criarPrimeiroAdmin()">Criar administrador e entrar</button>
+        <h2 style="margin:0 0 4px">Acesso não liberado</h2>
+        <p style="font-size:.85rem;color:var(--ink-soft);margin:0 0 20px">Sua conta${state.authUser&&state.authUser.email?' ('+esc(state.authUser.email)+')':''} entrou, mas ainda não tem acesso ao Licita Facil (ou foi desativada). Peça a um administrador para liberar.</p>
+        <button type="button" class="btn btn-primary" style="width:100%" onclick="fazerLogout()">Sair</button>
       </div>
     </div>`;
   }
@@ -9721,11 +9807,12 @@ function renderLogin(){
     <div style="min-height:100vh;width:100%;display:flex;align-items:center;justify-content:center;padding:20px">
       <div class="card" style="max-width:380px;width:100%;padding:28px">
         <h2 style="margin:0 0 4px">Licita Facil</h2>
-        <p style="font-size:.85rem;color:var(--ink-soft);margin:0 0 20px">Entre com seu usuário e senha.</p>
-        <div class="field" style="margin-bottom:12px"><label>Usuário</label><input id="login-nome-input" onkeydown="if(event.key==='Enter') tentarLogin()"></div>
-        <div class="field" style="margin-bottom:8px"><label>Senha</label><input type="password" id="login-senha-input" onkeydown="if(event.key==='Enter') tentarLogin()"></div>
+        <p style="font-size:.85rem;color:var(--ink-soft);margin:0 0 20px">Entre com seu e-mail e senha.</p>
+        <div class="field" style="margin-bottom:12px"><label>E-mail</label><input type="email" id="login-email-input" autocomplete="username" onkeydown="if(event.key==='Enter') tentarLogin()"></div>
+        <div class="field" style="margin-bottom:8px"><label>Senha</label><input type="password" id="login-senha-input" autocomplete="current-password" onkeydown="if(event.key==='Enter') tentarLogin()"></div>
         <p id="login-erro" style="font-size:.8rem;color:var(--crit);min-height:1.2em;margin:0 0 12px"></p>
         <button type="button" class="btn btn-primary" style="width:100%" onclick="tentarLogin()">Entrar</button>
+        <p style="text-align:center;margin:14px 0 0"><a href="#" style="font-size:.8rem;color:var(--ink-soft)" onclick="event.preventDefault(); esqueciSenha()">Esqueci minha senha</a></p>
       </div>
     </div>`;
 }
@@ -9736,7 +9823,9 @@ function render(){
   const hasSelection = active && typeof active.selectionStart==='number';
   const selStart = hasSelection ? active.selectionStart : null;
   const selEnd = hasSelection ? active.selectionEnd : null;
-  if(state.dbReady && !state.dbUnavailable && !state.autenticado){
+  if(state.dbReady && !state.dbUnavailable && (!state.authPronto || state.autenticando)){
+    document.getElementById('app').innerHTML = `<div style="min-height:100vh;display:flex;align-items:center;justify-content:center"><div class="empty"><h3>Carregando…</h3></div></div>`;
+  } else if(state.dbReady && !state.dbUnavailable && !state.autenticado){
     document.getElementById('app').innerHTML = renderLogin();
   } else {
     document.getElementById('app').innerHTML = `${renderSidebar()}<div class="main">${renderMain()}</div>`;
