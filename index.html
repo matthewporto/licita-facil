@@ -747,7 +747,7 @@ function iniciarAppCheck(){
     if(['localhost','127.0.0.1'].includes(location.hostname)){
       self.FIREBASE_APPCHECK_DEBUG_TOKEN = localStorage.getItem('licita_appcheck_debug') || true;
     }
-    firebase.appCheck().activate(APPCHECK_SITE_KEY, true);
+    firebase.appCheck().activate(new firebase.appCheck.ReCaptchaEnterpriseProvider(APPCHECK_SITE_KEY), true);
   }catch(e){ console.warn('App Check indisponível:', e); }
 }
 function onAuthChanged(user){
@@ -866,9 +866,9 @@ const FIREBASE_CONFIG = {
   appId: "1:384494208628:web:e06f1a5d4e101efd55b321",
 };
 
-// Chave pública (site key) do reCAPTCHA v3 usada pelo Firebase App Check. Cole aqui a chave gerada no console (passo a passo, etapa 6).
+// Chave pública (site key) do reCAPTCHA Enterprise (Fraud Defense) usada pelo Firebase App Check. Não é segredo.
 // Enquanto estiver vazia o App Check fica desligado no site.
-const APPCHECK_SITE_KEY = '';
+const APPCHECK_SITE_KEY = '6LfdMUcuAAAAABIVnHIfj3CoRHSfKTiD3cVaA4HD';
 
 function criarDownloadsLocal(){
   return {
